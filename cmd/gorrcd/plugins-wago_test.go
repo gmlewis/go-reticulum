@@ -24,6 +24,7 @@ import (
 	"github.com/gmlewis/go-reticulum/rns"
 	"github.com/gmlewis/go-reticulum/rrc"
 	"github.com/gmlewis/go-reticulum/rrc/cbor"
+	wago "github.com/wago-org/wago/src/wago"
 )
 
 // writeFixture writes fixture bytes into a fresh temp file and returns the
@@ -55,7 +56,7 @@ func TestPluginHostWagoAnswerFixture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("invoke(answer): %v", err)
 	}
-	if len(out) != 1 || out[0].I32() != 42 {
+	if len(out) != 1 || wago.AsI32(out[0]) != 42 {
 		t.Errorf("invoke(answer) = %v, want [42]", out)
 	}
 }

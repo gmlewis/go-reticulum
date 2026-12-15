@@ -33,6 +33,15 @@ const pluginMaxMemoryBytes = 16 * 1024 * 1024
 // pluginMaxTableEntries caps a plugin module's table entries at admission.
 const pluginMaxTableEntries = 1024
 
+// wagoBindingsOnce completes wago's lazy optimization-knob initialization
+// before the first compile. In wago v0.1.0-beta.17 initOptimizationBindings
+// publishes optBindingsInitialized before writing the knob globals, and a
+// concurrent compile reads them without joining the sync.Once, so two first
+// compiles race (caught by -race). OptKnobs runs that initialization under this
+// Once, whose completion is synchronized before every Do caller returns. Drop
+// this once upstream publishes a fix.
+var wagoBindingsOnce sync.Once
+
 // PluginHost hosts one sandboxed wasm command plugin in-process.
 type PluginHost struct {
 	mu      sync.Mutex
@@ -77,6 +86,7 @@ func (h *PluginHost) LoadPlugin(path string) error {
 		return fmt.Errorf("plugin store %v: %w", pluginName, err)
 	}
 
+	wagoBindingsOnce.Do(func() { _ = wago.OptKnobs() })
 	mod, err := h.rt.Compile(wasmBytes)
 	if err != nil {
 		return fmt.Errorf("plugin compile %v: %w", path, err)
@@ -97,22 +107,21 @@ func (h *PluginHost) instantiate(mod *wago.Module) (*wago.Instance, error) {
 		MaxMemoryBytes:  pluginMaxMemoryBytes,
 		MaxTableEntries: pluginMaxTableEntries,
 	}
-	imports := wago.Imports{
-		// Deny by default: only explicitly wired capabilities reach the
-		// guest. rns.log forwards a (ptr, len) message to the host logger.
-		"rns.log": wago.HostFunc(func(m wago.HostModule, params, results []uint64) {
-			logf := h.logf
-			if logf == nil {
-				return
-			}
-			mem := m.Memory()
-			ptr, length := uint32(params[0]), uint32(params[1])
-			if int(ptr)+int(length) > len(mem) || length == 0 {
-				return
-			}
-			logf("plugin: %v", string(mem[ptr:ptr+length]))
-		}),
-	}
+	imports := wago.NewImports()
+	// Deny by default: only explicitly wired capabilities reach the guest.
+	// rns.log forwards a (ptr, len) message to the host logger.
+	imports.HostFunc("rns", "log", func(caller wago.Caller, call wago.HostCall) {
+		logf := h.logf
+		if logf == nil {
+			return
+		}
+		mem := caller.Memory()
+		ptr, length := uint32(call.I32(0)), uint32(call.I32(1))
+		if length == 0 || uint64(ptr)+uint64(length) > uint64(len(mem)) {
+			return
+		}
+		logf("plugin: %v", string(mem[ptr:ptr+length]))
+	}).Params(wago.ValI32, wago.ValI32)
 	h.addStoreImports(imports)
 	instantiateCtx, cancel := context.WithTimeout(context.Background(), defaultPluginTimeout)
 	defer cancel()
@@ -131,45 +140,45 @@ func (h *PluginHost) Active() bool {
 // rns.kv_get reads one (n = bytes written, 0 = missing key, -1 = output
 // buffer too small; nothing is written partially). Keys and pointers are
 // bounds-checked against guest memory.
-func (h *PluginHost) addStoreImports(imports wago.Imports) {
+func (h *PluginHost) addStoreImports(imports *wago.Imports) {
 	store := h.store
-	imports["rns.kv_set"] = wago.HostFunc(func(m wago.HostModule, params, results []uint64) {
-		results[0] = 1
+	imports.HostFunc("rns", "kv_set", func(caller wago.Caller, call wago.HostCall) {
+		call.SetI32(0, 1)
 		if store == nil {
 			return
 		}
-		mem := m.Memory()
-		kPtr, kLen, vPtr, vLen := uint32(params[0]), uint32(params[1]), uint32(params[2]), uint32(params[3])
-		if int(kPtr)+int(kLen) > len(mem) || int(vPtr)+int(vLen) > len(mem) {
+		mem := caller.Memory()
+		kPtr, kLen, vPtr, vLen := uint32(call.I32(0)), uint32(call.I32(1)), uint32(call.I32(2)), uint32(call.I32(3))
+		if uint64(kPtr)+uint64(kLen) > uint64(len(mem)) || uint64(vPtr)+uint64(vLen) > uint64(len(mem)) {
 			return
 		}
 		if err := store.Set(string(mem[kPtr:kPtr+kLen]), mem[vPtr:vPtr+vLen]); err != nil {
 			return
 		}
-		results[0] = 0
-	})
-	imports["rns.kv_get"] = wago.HostFunc(func(m wago.HostModule, params, results []uint64) {
-		results[0] = 0
+		call.SetI32(0, 0)
+	}).Params(wago.ValI32, wago.ValI32, wago.ValI32, wago.ValI32).Results(wago.ValI32)
+	imports.HostFunc("rns", "kv_get", func(caller wago.Caller, call wago.HostCall) {
+		call.SetI32(0, 0)
 		if store == nil {
 			return
 		}
-		mem := m.Memory()
-		kPtr, kLen, outPtr, outCap := uint32(params[0]), uint32(params[1]), uint32(params[2]), uint32(params[3])
-		if int(kPtr)+int(kLen) > len(mem) {
-			results[0] = 0xFFFFFFFF // -1 as i32
+		mem := caller.Memory()
+		kPtr, kLen, outPtr, outCap := uint32(call.I32(0)), uint32(call.I32(1)), uint32(call.I32(2)), uint32(call.I32(3))
+		if uint64(kPtr)+uint64(kLen) > uint64(len(mem)) {
+			call.SetI32(0, -1)
 			return
 		}
 		value, ok, err := store.Get(string(mem[kPtr : kPtr+kLen]))
 		if err != nil || !ok {
 			return
 		}
-		if int(outCap) < len(value) || int(outPtr)+int(outCap) > len(mem) {
-			results[0] = 0xFFFFFFFF // -1 as i32: caller retries with a bigger buffer
+		if uint64(outCap) < uint64(len(value)) || uint64(outPtr)+uint64(outCap) > uint64(len(mem)) {
+			call.SetI32(0, -1) // caller retries with a bigger buffer
 			return
 		}
 		copy(mem[outPtr:outPtr+uint32(len(value))], value)
-		results[0] = uint64(uint32(len(value)))
-	})
+		call.SetI32(0, int32(len(value)))
+	}).Params(wago.ValI32, wago.ValI32, wago.ValI32, wago.ValI32).Results(wago.ValI32)
 }
 
 // HandleCommand runs the plugin's handle_command export: the request bytes
@@ -189,26 +198,26 @@ func (h *PluginHost) HandleCommand(req []byte, timeout time.Duration) ([]byte, e
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	allocRes, err := h.inst.Call(ctx, "wagoplugin_alloc", wago.ValueI32(int32(len(req))))
+	allocRes, err := h.inst.InvokeContext(ctx, "wagoplugin_alloc", wago.I32(int32(len(req))))
 	if err != nil {
 		return nil, fmt.Errorf("plugin alloc: %w", err)
 	}
 	if len(allocRes) < 1 {
 		return nil, errors.New("plugin wagoplugin_alloc must return a pointer")
 	}
-	inPtr := uint32(allocRes[0].I32())
+	inPtr := uint32(wago.AsI32(allocRes[0]))
 	if !h.inst.Write(inPtr, req) {
 		return nil, fmt.Errorf("plugin memory write at %v (%v bytes) failed", inPtr, len(req))
 	}
 
-	res, err := h.inst.Call(ctx, "handle_command", allocRes[0], wago.ValueI32(int32(len(req))))
+	res, err := h.inst.InvokeContext(ctx, "handle_command", allocRes[0], wago.I32(int32(len(req))))
 	if err != nil {
 		return nil, fmt.Errorf("plugin handle_command: %w", err)
 	}
 	if len(res) < 2 {
 		return nil, errors.New("plugin handle_command must return (ptr, len)")
 	}
-	outPtr, outLen := uint32(res[0].I32()), uint32(res[1].I32())
+	outPtr, outLen := uint32(wago.AsI32(res[0])), uint32(wago.AsI32(res[1]))
 	outBytes, ok := h.inst.Read(outPtr, outLen)
 	if !ok {
 		return nil, fmt.Errorf("plugin memory read at %v (%v bytes) failed", outPtr, outLen)
