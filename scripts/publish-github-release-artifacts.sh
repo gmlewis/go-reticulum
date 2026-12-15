@@ -62,17 +62,34 @@ if [[ -d "/opt/homebrew/bin" && ":$PATH:" != *":/opt/homebrew/bin:"* ]]; then
 	export PATH="${PATH}:/opt/homebrew/bin"
 fi
 
+# source_esp_idf sources an ESP-IDF export.sh as best-effort PATH setup. A
+# failing export.sh must not abort this script: under `set -e`, errexit stays
+# in force inside a sourced file even when the `source` command itself sits in
+# a `|| true` list, so a failed source (for example a checkout whose toolchains
+# were never installed) would terminate the shell silently. Disable errexit
+# around the source and warn instead; the Go program skips the ESP32-C5
+# firmware build when idf.py is still not in PATH.
+source_esp_idf() {
+	local export_sh="$1"
+	set +e
+	# shellcheck disable=SC1090
+	. "${export_sh}" >/dev/null 2>&1
+	local status=$?
+	set -e
+	if [[ ${status} -ne 0 ]]; then
+		echo "warning: ESP-IDF setup failed (${export_sh}, exit ${status});" \
+			"ESP32-C5 firmware will be skipped unless idf.py is in PATH" >&2
+	fi
+}
+
 # If idf.py is not in PATH, try sourcing ESP-IDF export.sh if IDF_PATH is set or in standard location:
 if ! command -v idf.py >/dev/null 2>&1; then
 	if [[ -n "${IDF_PATH:-}" && -f "${IDF_PATH}/export.sh" ]]; then
-		# shellcheck disable=SC1091
-		. "${IDF_PATH}/export.sh" >/dev/null 2>&1 || true
+		source_esp_idf "${IDF_PATH}/export.sh"
 	elif [[ -f "${HOME}/tools/esp/esp-idf/export.sh" ]]; then
-		# shellcheck disable=SC1091
-		. "${HOME}/tools/esp/esp-idf/export.sh" >/dev/null 2>&1 || true
+		source_esp_idf "${HOME}/tools/esp/esp-idf/export.sh"
 	elif [[ -f "${HOME}/esp/esp-idf/export.sh" ]]; then
-		# shellcheck disable=SC1091
-		. "${HOME}/esp/esp-idf/export.sh" >/dev/null 2>&1 || true
+		source_esp_idf "${HOME}/esp/esp-idf/export.sh"
 	fi
 fi
 
